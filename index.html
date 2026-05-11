@@ -1,0 +1,349 @@
+<!doctype html>
+<html lang="id">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>OGC WMS vs WFS - Latihan Mandiri (Berfungsi Penuh)</title>
+    <!-- OpenLayers v10.2.1 -->
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/ol@v10.2.1/ol.css" />
+    <script src="https://cdn.jsdelivr.net/npm/ol@v10.2.1/dist/ol.js"></script>
+    <style>
+      * {
+        margin: 0;
+        padding: 0;
+        box-sizing: border-box;
+      }
+      body {
+        font-family: "Segoe UI", Tahoma, Geneva, Verdana, sans-serif;
+        display: flex;
+        flex-direction: column;
+        height: 100vh;
+      }
+      .toolbar {
+        background: #2c3e50;
+        color: white;
+        padding: 8px 16px;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 12px;
+        align-items: center;
+        font-size: 14px;
+        z-index: 10;
+      }
+      .toolbar-group {
+        background: #34495e;
+        padding: 4px 12px;
+        border-radius: 6px;
+        display: flex;
+        gap: 12px;
+      }
+      .filter-area {
+        display: flex;
+        gap: 8px;
+        align-items: center;
+      }
+      .filter-area input {
+        padding: 5px 10px;
+        border-radius: 5px;
+        border: none;
+        width: 220px;
+      }
+      button {
+        background: #1abc9c;
+        border: none;
+        padding: 5px 12px;
+        border-radius: 5px;
+        cursor: pointer;
+        font-weight: bold;
+        transition: 0.2s;
+      }
+      button:hover {
+        background: #16a085;
+        color: white;
+      }
+      .info {
+        background: #ecf0f1;
+        color: #2c3e50;
+        padding: 5px 12px;
+        border-radius: 20px;
+        font-size: 12px;
+        margin-left: auto;
+      }
+      #map {
+        flex: 1;
+      }
+      .ol-popup {
+        position: absolute;
+        background: white;
+        box-shadow: 0 1px 4px rgba(0, 0, 0, 0.2);
+        padding: 12px;
+        border-radius: 10px;
+        border: 1px solid #ccc;
+        min-width: 220px;
+        max-width: 300px;
+        font-size: 13px;
+        z-index: 20;
+      }
+      .ol-popup-closer {
+        text-decoration: none;
+        float: right;
+        font-weight: bold;
+        font-size: 16px;
+        cursor: pointer;
+        color: #999;
+        margin-left: 8px;
+      }
+      .ol-popup-closer:hover {
+        color: black;
+      }
+      hr {
+        margin: 6px 0;
+      }
+      .error-msg {
+        color: #e74c3c;
+        background: #fdf0ed;
+        padding: 2px 6px;
+        border-radius: 4px;
+        font-size: 11px;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="toolbar">
+      <div class="toolbar-group">
+        <label><input type="checkbox" id="toggleWMS" checked /> WMS (Raster) - Water Areas</label>
+        <label><input type="checkbox" id="toggleOSM" checked /> Basemap (OSM)</label>
+        <label><input type="checkbox" id="toggleWFS" checked /> WFS (Vektor) - Water Areas</label>
+      </div>
+      <div class="toolbar-group filter-area">
+        <span> Filter CQL (WFS):</span>
+        <input type="text" id="cqlFilter" placeholder="" />
+        <button id="applyFilter">Terapkan</button>
+        <button id="resetFilter">Reset</button>
+      </div>
+      <div class="info"><strong>Klik WMS</strong> → Info atribut | <strong>Klik WFS</strong> → Popup atribut</div>
+    </div>
+    <div id="map"></div>
+
+    <script>
+      // ============================================================
+      // 1. PETA DENGAN BASEMAP OSM (stabil)
+      // ============================================================
+      const map = new ol.Map({
+        target: "map",
+        view: new ol.View({
+          center: [1000000, 6000000], // Area Eropa (data water_areas padat)
+          zoom: 6,
+          projection: "EPSG:3857",
+        }),
+      });
+
+      const basemap = new ol.layer.Tile({
+        source: new ol.source.OSM(),
+        zIndex: 0, // Pastikan basemap berada di paling bawah
+      });
+      map.addLayer(basemap);
+
+      // ============================================================
+      // 2. LAYER WMS (water_areas dari ahocevar.com)
+      //    WMS 1.1.1 + SRS=EPSG:3857 untuk menghindari axis order
+      // ============================================================
+      const wmsWater = new ol.layer.Tile({
+        visible: true,
+        source: new ol.source.TileWMS({
+          url: "https://ahocevar.com/geoserver/osm/wms",
+          params: {
+            LAYERS: "osm:water_areas",
+            VERSION: "1.1.1",
+            SRS: "EPSG:3857",
+            FORMAT: "image/png",
+            TRANSPARENT: true,
+          },
+          serverType: "geoserver",
+          crossOrigin: "Anonymous",
+        }),
+      });
+      map.addLayer(wmsWater);
+
+      // ============================================================
+      // 3. LAYER WFS (water_areas) dengan BBOX strategy & CQL filter
+      //    Menggunakan WFS 1.1.0 dan output GeoJSON
+      // ============================================================
+      let wfsSource = null;
+      let wfsLayer = null;
+
+      // Fungsi untuk membuat WFS source dengan filter tertentu
+      function createWFSSource(cqlFilterValue = "") {
+        return new ol.source.Vector({
+          format: new ol.format.GeoJSON({
+            featureProjection: "EPSG:3857",
+            dataProjection: "EPSG:4326",
+          }),
+          url: function (extent) {
+            // extent dalam EPSG:3857, kita perlu bbox dalam EPSG:4326 untuk WFS
+            const [minX, minY, maxX, maxY] = extent;
+            const toLonLat = (x, y) => {
+              const lon = (x * 180) / 20037508.34;
+              const lat = (Math.atan(Math.exp((y * Math.PI) / 20037508.34)) * 360) / Math.PI - 90;
+              return [lon, lat];
+            };
+            const [minLon, maxLat] = toLonLat(minX, minY);
+            const [maxLon, minLat] = toLonLat(maxX, maxY);
+
+            let url = `https://ahocevar.com/geoserver/osm/wfs?service=WFS&version=1.1.0&request=GetFeature&typeName=osm:water_areas&outputFormat=application/json&srsName=EPSG:4326&bbox=${minLon},${minLat},${maxLon},${maxLat},EPSG:4326`;
+            if (cqlFilterValue && cqlFilterValue.trim() !== "") {
+              url += `&CQL_FILTER=${encodeURIComponent(cqlFilterValue)}`;
+            }
+            return url;
+          },
+          strategy: ol.loadingstrategy.bbox,
+        });
+      }
+
+      // Inisialisasi awal
+      wfsSource = createWFSSource("");
+      wfsLayer = new ol.layer.Vector({
+        source: wfsSource,
+        visible: true,
+        style: new ol.style.Style({
+          fill: new ol.style.Fill({ color: "rgba(70, 150, 220, 0.4)" }),
+          stroke: new ol.style.Stroke({ color: "#1f6ea0", width: 1.5 }),
+        }),
+      });
+      map.addLayer(wfsLayer);
+
+      // ============================================================
+      // 4. TOGGLE VISIBILITY
+      // ============================================================
+      document.getElementById("toggleWMS").addEventListener("change", (e) => wmsWater.setVisible(e.target.checked));
+      document.getElementById("toggleWFS").addEventListener("change", (e) => wfsLayer.setVisible(e.target.checked));
+      document.getElementById("toggleOSM").addEventListener("change", (e) => basemap.setVisible(e.target.checked));
+
+      // ============================================================
+      // 5. CQL FILTER INTERAKTIF
+      // ============================================================
+      function reloadWFS() {
+        const filterVal = document.getElementById("cqlFilter").value;
+        const newSource = createWFSSource(filterVal);
+        wfsLayer.setSource(newSource);
+        wfsSource = newSource;
+        console.log(`Filter WFS: ${filterVal || "(tanpa filter)"}`);
+      }
+      document.getElementById("applyFilter").addEventListener("click", reloadWFS);
+      document.getElementById("resetFilter").addEventListener("click", () => {
+        document.getElementById("cqlFilter").value = "";
+        reloadWFS();
+      });
+
+      // ============================================================
+      // 6. POPUP UNTUK WFS (klik fitur vektor)
+      // ============================================================
+      const popupDiv = document.createElement("div");
+      popupDiv.className = "ol-popup";
+      const closeBtn = document.createElement("a");
+      closeBtn.className = "ol-popup-closer";
+      closeBtn.href = "#";
+      closeBtn.textContent = "✖";
+      popupDiv.appendChild(closeBtn);
+      const popupContent = document.createElement("div");
+      popupDiv.appendChild(popupContent);
+      const popupOverlay = new ol.Overlay({ element: popupDiv, positioning: "bottom-center", offset: [0, -10], stopEvent: true });
+      map.addOverlay(popupOverlay);
+      closeBtn.onclick = () => {
+        popupOverlay.setPosition(undefined);
+        return false;
+      };
+
+      // Seleksi fitur WFS dengan highlight
+      const selectInteraction = new ol.interaction.Select({
+        condition: ol.events.condition.click,
+        layers: [wfsLayer],
+        style: new ol.style.Style({
+          stroke: new ol.style.Stroke({ color: "#ff3333", width: 3 }),
+          fill: new ol.style.Fill({ color: "rgba(255,0,0,0.2)" }),
+        }),
+      });
+      map.addInteraction(selectInteraction);
+
+      selectInteraction.on("select", (e) => {
+        const selected = e.selected;
+        if (selected.length > 0) {
+          const feature = selected[0];
+          const props = feature.getProperties();
+          delete props.geometry;
+          let html = "<strong> Atribut Fitur (WFS)</strong><hr>";
+          let count = 0;
+          for (let [key, value] of Object.entries(props)) {
+            if (value !== undefined && value !== null && typeof value !== "object") {
+              html += `<strong>${key}:</strong> ${value}<br>`;
+              count++;
+            }
+          }
+          if (count === 0) html += "<i>Tidak ada atribut</i>";
+          popupContent.innerHTML = html;
+          const geom = feature.getGeometry();
+          if (geom) {
+            const coord = geom.getType() === "Point" ? geom.getCoordinates() : geom.getInteriorPoint().getCoordinates();
+            popupOverlay.setPosition(coord);
+          }
+        } else {
+          popupOverlay.setPosition(undefined);
+        }
+      });
+
+      // ============================================================
+      // 7. GETFEATUREINFO UNTUK WMS (klik pada peta, tidak tumpang tindih WFS)
+      // ============================================================
+      map.on("click", (event) => {
+        // Jika klik mengenai fitur WFS, jangan jalankan GetFeatureInfo WMS
+        const hitWFS = map.hasFeatureAtPixel(event.pixel, { layerFilter: (layer) => layer === wfsLayer });
+        if (hitWFS) return;
+        if (!wmsWater.getVisible()) return;
+
+        const viewResolution = map.getView().getResolution();
+        const url = wmsWater.getSource().getFeatureInfoUrl(event.coordinate, viewResolution, map.getView().getProjection(), {
+          INFO_FORMAT: "application/json",
+          QUERY_LAYERS: "osm:water_areas",
+          FEATURE_COUNT: 5,
+        });
+
+        if (url) {
+          fetch(url)
+            .then((response) => response.json())
+            .then((data) => {
+              if (data && data.features && data.features.length > 0) {
+                let html = "<strong> Info Fitur (WMS GetFeatureInfo)</strong><hr>";
+                data.features.forEach((feat, idx) => {
+                  html += `<b>Fitur ${idx + 1}:</b><br>`;
+                  for (let [k, v] of Object.entries(feat.properties)) {
+                    if (v !== null && typeof v !== "object") {
+                      html += `${k}: ${v}<br>`;
+                    }
+                  }
+                  html += "<hr>";
+                });
+                popupContent.innerHTML = html;
+                popupOverlay.setPosition(event.coordinate);
+              } else {
+                popupContent.innerHTML = "<i>Tidak ada fitur water areas di titik ini</i>";
+                popupOverlay.setPosition(event.coordinate);
+                setTimeout(() => popupOverlay.setPosition(undefined), 1500);
+              }
+            })
+            .catch((err) => {
+              console.warn("GetFeatureInfo error:", err);
+              popupContent.innerHTML = "<strong> Error</strong><br>Gagal mengambil info WMS.";
+              popupOverlay.setPosition(event.coordinate);
+              setTimeout(() => popupOverlay.setPosition(undefined), 2000);
+            });
+        }
+      });
+
+      // ============================================================
+      // 8. INFORMASI KE KONSOL
+      // ============================================================
+      console.log(" Aplikasi siap. Filter CQL : fclascontohs='river'  atau  fclass='lake'  atau  name LIKE '%Rhein%'");
+      console.log(" Tips: Pastikan area peta di Eropa (Belanda/Jerman) karena data water_areas padat di sana.");
+    </script>
+  </body>
+</html>
